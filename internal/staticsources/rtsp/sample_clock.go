@@ -92,6 +92,19 @@ type sampleClock struct {
 	holdSamples     uint64
 	holdSteps       int
 
+	// offset is the sum of the absorbed jumps: every stamp of the sender is lowered by it.
+	offset uint32
+	// lead is how far the stamps ran ahead of the sample count, less the absorbed jumps. leadMin and
+	// leadMinPrev are its low points in this and the previous sampleClockResyncWindow, leadAfter is
+	// the low point since the last jump.
+	lead, leadMin, leadMinPrev, leadAfter int64
+	leadWindow                            time.Time
+	// videoStepped says whether a video track of the same source made such a step since that time.
+	videoStepped func(since time.Time) bool
+	absorbed     uint64
+	absorbedLog  time.Time
+	onAbsorb     func(jump time.Duration, count uint64)
+
 	// AAC re-sync: lag is the arrival time since the clock was anchored minus the output time since
 	// it, summed packet by packet so a session of weeks cannot overflow or wrap.
 	lagTracking bool
@@ -191,7 +204,7 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 
 	// duplicate or reordered packet: place it relative to the newest one, keep the state.
 	if step == 0 || step >= 0x8000 {
-		if c.active || c.holding {
+		if c.active || c.holding || c.offset != 0 {
 			back := uint32(c.prevSeq - pkt.SequenceNumber)
 			pkt.Timestamp = c.prevOut - back*samples
 			c.retimed++
@@ -246,6 +259,13 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 
 	if c.active || c.holding {
 		pkt.Timestamp = c.prevOut + c.prevSamples*uint32(step)
+	} else if c.offset != 0 {
+		pkt.Timestamp = in - c.offset
+		// The held stamps can lead the sender's by a packet's wobble when the hold ends: slow down over
+		// a few packets instead of stepping back.
+		if slowest := c.prevSamples * uint32(step) / 2; int32(pkt.Timestamp-c.prevOut) < int32(slowest) {
+			pkt.Timestamp = c.prevOut + slowest
+		}
 	}
 	if c.aacFrameLength > 0 {
 		c.resync(pkt, step, now, justActivated)
@@ -268,7 +288,11 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 // much. From the first such step the track is held to its sample count, so no reader ever sees the
 // jump. After sampleClockHoldWindow, sampleClockUnderAdvances or more of them, with the samples
 // arriving at no more than 1/0.65 of the clock rate, mean the stamps are wrong for good. Fewer mean
-// the sender stepped its clock once, and the hold ends: the track continues on the sender's stamps.
+// one jump, and the hold ends. When a video track of the source stepped too, the sender moved its
+// clock and the track follows it. When only this track jumped, the jump is taken off every later
+// stamp: a camera behind a Dahua recorder jumps its audio alone by 0x400000 (65 s), 2 to 3 times
+// in a busy minute and then not for ten, and following those stamps put the sound of its files 28
+// minutes away from their picture.
 // A sender slower than its clock is retimed too, because resync steps over what it never sent: the
 // second stream of the recorder below makes the same jumps at 48 percent of its clock rate.
 //
@@ -279,16 +303,19 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 // reset about 1734 times an hour. Holding matters: tx.22 let the jumps of the first 2 s through, and
 // the audio of every file then began 47 minutes after its video.
 //
-// It is blind to wrong steps under sampleClockHoldStep, and to a sender that is also much faster
+// It is blind to wrong steps under sampleClockHoldStep, to a jump of the audio within
+// sampleClockHoldWindow of a jump of the video, and to a sender that is also much faster
 // than its clock. Fixed-width codecs keep their own two triggers only.
 func (c *sampleClock) impossibleSteps(step uint16, now time.Time, advance int64) bool {
 	if c.aacFrameLength == 0 || c.clockRate <= 0 {
 		return false
 	}
-	stamped := time.Duration(advance) * time.Second / time.Duration(c.clockRate)
-	impossible := stamped-now.Sub(c.prevArrival) > sampleClockHoldStep || stamped < -sampleClockHoldStep
+	expected := int64(c.prevSamples) * int64(step)
+	c.lead += advance - expected
+	impossible := impossibleStep(advance, c.clockRate, now.Sub(c.prevArrival))
 	if !c.holding {
 		if !impossible {
+			c.trackLead(now, advance > 2*expected)
 			return false
 		}
 		c.holding = true
@@ -299,7 +326,9 @@ func (c *sampleClock) impossibleSteps(step uint16, now time.Time, advance int64)
 	c.holdSamples += uint64(c.prevSamples) * uint64(step)
 	if impossible {
 		c.holdSteps++
+		c.leadAfter = c.lead
 	}
+	c.leadAfter = min(c.leadAfter, c.lead)
 
 	elapsed := now.Sub(c.holdStarted)
 	if elapsed < sampleClockHoldWindow {
@@ -307,7 +336,48 @@ func (c *sampleClock) impossibleSteps(step uint16, now time.Time, advance int64)
 	}
 	c.holding = false
 	expectedArrival := time.Duration(c.holdSamples) * time.Second / time.Duration(c.clockRate)
-	return c.holdSteps >= sampleClockUnderAdvances && elapsed >= expectedArrival*65/100
+	if c.holdSteps >= sampleClockUnderAdvances && elapsed >= expectedArrival*65/100 {
+		return true
+	}
+	if c.videoStepped != nil && c.videoStepped(c.holdStarted.Add(-sampleClockHoldWindow)) {
+		c.leadMin, c.leadMinPrev = c.leadAfter, c.leadAfter
+		return false
+	}
+	c.absorb(c.leadAfter-min(c.leadMin, c.leadMinPrev), now)
+	return false
+}
+
+// trackLead keeps the low point of the lead over the last one to two windows. The stamps of a real
+// sender wobble around its sample count (the camera below by up to 1152 ticks, in a fixed pattern),
+// so a jump measured between two single packets is off by as much, every time the same way; between
+// two low points it is exact. A silence gap moves the lead for good, so the low points restart there.
+func (c *sampleClock) trackLead(now time.Time, gap bool) {
+	switch {
+	case gap:
+		c.leadMin, c.leadMinPrev, c.leadWindow = c.lead, c.lead, now
+	case now.Sub(c.leadWindow) >= sampleClockResyncWindow:
+		c.leadMin, c.leadMinPrev, c.leadWindow = c.lead, c.leadMin, now
+	default:
+		c.leadMin = min(c.leadMin, c.lead)
+	}
+}
+
+// absorb takes a jump of this track alone off every later stamp.
+func (c *sampleClock) absorb(jump int64, now time.Time) {
+	c.offset += uint32(jump)
+	c.lead -= jump
+	c.absorbed++
+	if c.onAbsorb != nil && (c.absorbed == 1 || now.Sub(c.absorbedLog) >= sampleClockReportEvery) {
+		c.absorbedLog = now
+		c.onAbsorb(time.Duration(jump)*time.Second/time.Duration(c.clockRate), c.absorbed)
+	}
+}
+
+// impossibleStep reports a timestamp step over sampleClockHoldStep ahead of the time that passed, or
+// backwards by as much.
+func impossibleStep(advance int64, clockRate int, passed time.Duration) bool {
+	stamped := time.Duration(advance) * time.Second / time.Duration(clockRate)
+	return stamped-passed > sampleClockHoldStep || stamped < -sampleClockHoldStep
 }
 
 // resync steps a sample-timed AAC clock forward over the access units its sender never sent. It
@@ -370,8 +440,37 @@ type timestampRepairSource struct {
 	*gortsplib.Client
 	log           logger.Writer
 	walls         map[*description.Media][]*wallClock
+	videoSteps    videoSteps
 	preserveNTP   bool
 	absoluteTimes sync.Map // Only populated during absolute-timestamp RTP callbacks.
+}
+
+// videoSteps remembers when a video track last stamped a step that cannot be real, by the rule the
+// AAC sample clock uses, so audio can tell a jump of its own from a step of the sender's clock.
+type videoSteps struct {
+	mutex sync.Mutex // UDP callbacks of two tracks can run concurrently.
+	last  time.Time
+}
+
+func (s *videoSteps) since(t time.Time) bool {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	return !s.last.IsZero() && !s.last.Before(t)
+}
+
+// watch returns the check to call with every packet of one video track.
+func (s *videoSteps) watch(clockRate int) func(*rtp.Packet) {
+	var arrival time.Time
+	var stamp uint32
+	return func(pkt *rtp.Packet) {
+		now := sampleClockNow()
+		if !arrival.IsZero() && impossibleStep(int64(int32(pkt.Timestamp-stamp)), clockRate, now.Sub(arrival)) {
+			s.mutex.Lock()
+			s.last = now
+			s.mutex.Unlock()
+		}
+		arrival, stamp = now, pkt.Timestamp
+	}
 }
 
 type packetAbsoluteTime struct {
@@ -409,10 +508,15 @@ func (s *timestampRepairSource) OnPacketRTP(medi *description.Media, forma forma
 
 	clock := newSampleClock(forma)
 	if clock != nil {
+		clock.videoStepped = s.videoSteps.since
 		clock.onStart = func(samplesPerPacket uint32, timestampStep uint32) {
 			s.log.Log(logger.Warn, "sample clock: %s %d Hz RTP timestamps advance %d per %d-sample packet; "+
 				"timing the track by its sample count from now on",
 				codec, rate, int32(timestampStep), samplesPerPacket)
+		}
+		clock.onAbsorb = func(jump time.Duration, count uint64) {
+			s.log.Log(logger.Warn, "sample clock: %s %d Hz RTP timestamps jumped by %v while the video did not; "+
+				"taking the jump off the track, %d so far", codec, rate, jump, count)
 		}
 		clock.onReport = func(retimed uint64) {
 			s.log.Log(logger.Warn, "sample clock: %s %d Hz still timed by sample count, %d packets retimed",
@@ -450,6 +554,11 @@ func (s *timestampRepairSource) OnPacketRTP(medi *description.Media, forma forma
 		}
 	}
 
+	var watchVideo func(*rtp.Packet)
+	if medi.Type == description.MediaTypeVideo && rate > 0 {
+		watchVideo = s.videoSteps.watch(rate)
+	}
+
 	if clock == nil && wall == nil {
 		s.Client.OnPacketRTP(medi, forma, cb)
 		return
@@ -460,6 +569,9 @@ func (s *timestampRepairSource) OnPacketRTP(medi *description.Media, forma forma
 			ntp, available := s.Client.PacketNTP(medi, pkt)
 			s.absoluteTimes.Store(pkt, packetAbsoluteTime{medi, ntp, available})
 			defer s.absoluteTimes.Delete(pkt)
+		}
+		if watchVideo != nil {
+			watchVideo(pkt)
 		}
 		if clock != nil {
 			clock.process(pkt)

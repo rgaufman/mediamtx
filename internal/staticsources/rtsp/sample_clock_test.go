@@ -197,10 +197,24 @@ type aacRun struct {
 	activeAt    int // index of the first packet processed while active, -1 if never
 	activeAfter time.Duration
 	starts      int
+
+	absorbed      []time.Duration // the jumps logged
+	absorbedCount uint64
 }
 
 func runAAC(t *testing.T, records []aacRecord, stamp func(i int, r aacRecord) uint32) aacRun {
+	return runAACBesideVideo(t, records, stamp, false)
+}
+
+// runAACBesideVideo also says whether the video of the source stepped with the audio.
+func runAACBesideVideo(
+	t *testing.T, records []aacRecord, stamp func(i int, r aacRecord) uint32, videoStepped bool,
+) aacRun {
+	t.Helper()
 	clock, log := newTestSampleClock(t, jumpingAACFormat())
+	clock.videoStepped = func(time.Time) bool { return videoStepped }
+	var absorbed []time.Duration
+	clock.onAbsorb = func(jump time.Duration, _ uint64) { absorbed = append(absorbed, jump) }
 	var now time.Time
 	sampleClockNow = func() time.Time { return now }
 	t.Cleanup(func() { sampleClockNow = time.Now })
@@ -216,6 +230,7 @@ func runAAC(t *testing.T, records []aacRecord, stamp func(i int, r aacRecord) ui
 		run.out = append(run.out, pkt.Timestamp)
 	}
 	run.starts = len(log.starts)
+	run.absorbed, run.absorbedCount = absorbed, clock.absorbed
 	return run
 }
 
@@ -300,7 +315,7 @@ func TestSampleClockLeavesCorrectAACAlone(t *testing.T) {
 	}
 }
 
-// A sender that steps its clock once, forwards or backwards, is otherwise right. tx.22 retimed
+// A sender that steps the clock of all its tracks once, forwards or backwards, is otherwise right. tx.22 retimed
 // a healthy camera on the same recorder for the whole session; a single step in
 // the rate window reproduces that.
 func TestSampleClockLeavesOneAACClockStepAlone(t *testing.T) {
@@ -315,7 +330,7 @@ func TestSampleClockLeavesOneAACClockStepAlone(t *testing.T) {
 				}
 				return ts
 			}
-			run := runAAC(t, records, stamp)
+			run := runAACBesideVideo(t, records, stamp, true)
 			require.Equal(t, -1, run.activeAt)
 			// The step reaches readers once, at most the hold window later, and nothing else changes.
 			released := records[200].arrival.Add(sampleClockHoldWindow + 100*time.Millisecond)
@@ -326,6 +341,153 @@ func TestSampleClockLeavesOneAACClockStepAlone(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A jump the video did not make is a fault of the audio stamps alone. Following it put the sound of
+// a camera's files 28 minutes away from their picture (21 Dec 2026).
+func TestSampleClockAbsorbsAnAACJumpTheVideoDidNotMake(t *testing.T) {
+	records := loadJumpingAAC(t)[2]
+	minute := uint32(60 * 64000)
+	for name, jump := range map[string]uint32{"forwards": minute, "backwards": -minute} {
+		t.Run(name, func(t *testing.T) {
+			steady := func(r aacRecord) uint32 { return records[0].timestamp + uint32(r.seq-records[0].seq)*1024 }
+			// Two jumps, 13 s apart: the second adds to the first.
+			run := runAAC(t, records, func(i int, r aacRecord) uint32 {
+				ts := steady(r)
+				if i >= 200 {
+					ts += jump
+				}
+				if i >= 1000 {
+					ts += jump
+				}
+				return ts
+			})
+			require.Equal(t, -1, run.activeAt)
+			for i, r := range records {
+				require.Equal(t, steady(r), run.out[i], "packet %d", i)
+			}
+			// The first jump is logged; the second waits for the next report.
+			require.Equal(t, []time.Duration{time.Duration(int32(jump)) * time.Second / 64000}, run.absorbed)
+			require.Equal(t, uint64(2), run.absorbedCount)
+		})
+	}
+}
+
+func TestSampleClockMeasuresAnAACJumpNextToOtherFaults(t *testing.T) {
+	const jump = 0x400000
+	// Every case: a clean 16 ms stream with a jump at packet 300; change edits it before that.
+	for name, change := range map[string]func(i int, r *aacRecord) (keep bool){
+		"after a silence of ten seconds": func(i int, r *aacRecord) bool {
+			if i >= 280 {
+				r.timestamp += 10 * 64000
+				r.arrival = r.arrival.Add(10 * time.Second)
+			}
+			return true
+		},
+		"with the packets around it lost": func(i int, _ *aacRecord) bool { return i < 295 || i > 305 },
+		"with a network stall over it": func(i int, r *aacRecord) bool {
+			if i >= 290 && i < 340 {
+				r.arrival = r.arrival.Add(time.Duration(340-i) * 16 * time.Millisecond)
+			}
+			return true
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var records []aacRecord
+			var clean []uint32
+			for i := range 1000 {
+				r := aacRecord{
+					seq: uint16(65000 + i), timestamp: uint32(4294000000 + i*1024),
+					arrival: time.Unix(1000, 0).Add(time.Duration(i) * 16 * time.Millisecond), length: 200,
+				}
+				if !change(i, &r) {
+					continue
+				}
+				clean = append(clean, r.timestamp)
+				if i >= 300 {
+					r.timestamp += jump
+				}
+				records = append(records, r)
+			}
+			run := runAAC(t, records, func(_ int, r aacRecord) uint32 { return r.timestamp })
+			require.Equal(t, -1, run.activeAt)
+			require.Equal(t, uint64(1), run.absorbedCount)
+			require.Equal(t, clean, run.out)
+		})
+	}
+}
+
+// The sender's own clock change still reaches readers whole after a jump was taken off.
+func TestSampleClockFollowsAClockStepAfterAnAbsorbedJump(t *testing.T) {
+	clock, _ := newTestSampleClock(t, jumpingAACFormat())
+	now := time.Unix(1000, 0)
+	sampleClockNow = func() time.Time { return now }
+	t.Cleanup(func() { sampleClockNow = time.Now })
+	stepped := false
+	clock.videoStepped = func(time.Time) bool { return stepped }
+	var out uint32
+	for i := range 1200 {
+		ts := uint32(i * 1024)
+		if i >= 200 {
+			ts += 0x400000
+		}
+		if i >= 700 {
+			stepped = true
+			ts += 3600 * 64000
+		}
+		pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: uint16(i), Timestamp: ts}, Payload: aacPayload(200)}
+		clock.process(pkt)
+		out = pkt.Timestamp
+		if i == 699 {
+			require.Equal(t, uint32(i*1024), out)
+		}
+		now = now.Add(16 * time.Millisecond)
+	}
+	require.Equal(t, uint32(1199*1024+3600*64000), out)
+}
+
+// Three minutes of one camera behind a Dahua recorder whose audio alone jumps by 0x400000.
+func TestSampleClockKeepsRarelyJumpingAACNextToArrival(t *testing.T) {
+	for channel, records := range loadAACTiming(t, "testdata/dahua_aac_rare_jump_timing.csv") {
+		t.Run(strconv.Itoa(channel), func(t *testing.T) {
+			run := runAAC(t, records, func(_ int, r aacRecord) uint32 { return r.timestamp })
+			jumps, previous := uint32(0), -1000
+			for i := 1; i < len(records); i++ {
+				if records[i].timestamp-records[i-1].timestamp > 64000 {
+					jumps++
+					previous = i
+				}
+				require.InDelta(t, 1024, int32(run.out[i]-run.out[i-1]), 768, "packet %d", i)
+				// Out of the hold the track is the sender's own, less the jumps: nothing is left to add up.
+				if i > previous+200 {
+					require.Equal(t, records[i].timestamp-jumps*0x400000, run.out[i], "packet %d", i)
+				}
+			}
+			require.Equal(t, uint32(2), jumps)
+			require.Equal(t, uint64(2), run.absorbedCount)
+			require.Equal(t, -1, run.activeAt)
+		})
+	}
+}
+
+func TestVideoStepsRemembersOnlyImpossibleSteps(t *testing.T) {
+	now := time.Unix(1000, 0)
+	sampleClockNow = func() time.Time { return now }
+	t.Cleanup(func() { sampleClockNow = time.Now })
+	var steps videoSteps
+	watch := steps.watch(90000)
+	frame := func(passed time.Duration, stamp uint32) bool {
+		now = now.Add(passed)
+		watch(&rtp.Packet{Header: rtp.Header{Timestamp: stamp}})
+		return steps.since(now)
+	}
+	require.False(t, frame(0, 1000))
+	require.False(t, frame(40*time.Millisecond, 4600), "a frame interval")
+	require.False(t, frame(10*time.Second, 4600+900000), "a pause the stamps account for")
+	require.False(t, frame(0, 4600+900000+3600), "a late burst")
+	require.True(t, frame(40*time.Millisecond, 4600+900000+3600+90000*60), "a jump of a minute")
+	require.True(t, frame(40*time.Millisecond, 4600), "a jump backwards")
+	require.False(t, steps.since(now.Add(time.Millisecond)))
 }
 
 // Real silence suppression: the sender stops for ten seconds and the RTP clock jumps forward by

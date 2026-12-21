@@ -61,6 +61,11 @@ Behaviour that changed in the merge:
 - An AAC track whose timestamps keep jumping is retimed even when the sender is slower than its clock.
   The captured second stream of a Dahua recorder (48 percent of its clock rate) went from 17 recording
   resets a minute to 0.
+- An AAC jump that the video did not make is taken off the track (tx.25). Until then the track
+  followed it after a 2 s hold: a camera whose audio jumps by 0x400000 now and then had 60 s files
+  with a 1764 to 1830 s audio track. The jump is measured between the low points of the stamps before
+  and after it, so nothing adds up; measured packet to packet it left 18 ms behind each time. A jump
+  the video makes too is still followed.
 
 On macOS these tests also fail or hang on unmodified upstream: the multicast cases of gortsplib and
 of the MPEG-TS and RTP sources. Unix socket tests need a short `TMPDIR`.
