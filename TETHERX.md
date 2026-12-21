@@ -45,6 +45,26 @@ evidence rather than copying evolving status into code comments.
 
 ## Approved surveillance integration
 
+### Upstream sync, 21 December 2026
+
+Merged upstream MediaMTX main `82aed711` and gortsplib main `caf3f117`. Upstream now pairs an HTTP
+tunnel's two requests itself, so our gortsplib tunnel fix is retired: with 100 ms forced between the
+GET's reply and its registration, our test case passes 20 of 20 on unmodified upstream main and
+fails on v5.7.0. The provisioner's source patches (error log rate limit, source error history,
+configuration watcher, AAC sample clock) and gortsplib patches (one transport per session, H265
+marker on every slice) are now commits here. Only the gohlslib live view patch stays in the provisioner.
+
+Behaviour that changed in the merge:
+
+- Closing the API cancels a running path read after the HTTP server's 2 s grace period, not at once,
+  because upstream removed the API's own context.
+- An AAC track whose timestamps keep jumping is retimed even when the sender is slower than its clock.
+  The captured second stream of a Dahua recorder (48 percent of its clock rate) went from 17 recording
+  resets a minute to 0.
+
+On macOS these tests also fail or hang on unmodified upstream: the multicast cases of gortsplib and
+of the MPEG-TS and RTP sources. Unix socket tests need a short `TMPDIR`.
+
 ### Upstream sync and publication, 7 November 2026
 
 PROVEN: merged upstream MediaMTX main `b04cc448bf577d205313faaedaded82e71bacaba`,

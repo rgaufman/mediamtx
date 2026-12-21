@@ -18,10 +18,7 @@ func (a *API) onPathReadersList(ctx *gin.Context) {
 		return
 	}
 
-	reqCtx, cancel := a.requestContext(ctx)
-	defer cancel()
-
-	data, err := a.PathManager.APIReadersList(reqCtx, pathName)
+	data, err := a.PathManager.APIReadersList(ctx.Request.Context(), pathName)
 	if err != nil {
 		if errors.Is(err, conf.ErrPathNotFound) {
 			a.writeError(ctx, http.StatusNotFound, err)
@@ -55,10 +52,7 @@ func (a *API) onPathReadersGet(ctx *gin.Context) {
 		return
 	}
 
-	reqCtx, cancel := a.requestContext(ctx)
-	defer cancel()
-
-	data, err := a.PathManager.APIReadersGet(reqCtx, pathName, id)
+	data, err := a.PathManager.APIReadersGet(ctx.Request.Context(), pathName, id)
 	if err != nil {
 		if errors.Is(err, conf.ErrPathNotFound) || errors.Is(err, defs.ErrPathReaderNotFound) {
 			a.writeError(ctx, http.StatusNotFound, err)

@@ -220,9 +220,12 @@ func (*APIStaticSourceTypeSpecificMoQ) apiStaticSourceTypeSpecific() {}
 
 // APIStaticSource is a static source.
 type APIStaticSource struct {
-	Created      time.Time                   `json:"created"`
-	State        APIStaticSourceState        `json:"state"`
-	LastError    string                      `json:"lastError"`
-	Type         APIPathSourceType           `json:"type"`
-	TypeSpecific APIStaticSourceTypeSpecific `json:"typeSpecific"`
+	Created          time.Time                   `json:"created"`
+	State            APIStaticSourceState        `json:"state"`
+	LastError        string                      `json:"lastError"`
+	LastErrorMessage string                      `json:"lastErrorMessage"`
+	LastErrorTime    *time.Time                  `json:"lastErrorTime"`
+	ErrorCount       uint64                      `json:"errorCount"`
+	Type             APIPathSourceType           `json:"type"`
+	TypeSpecific     APIStaticSourceTypeSpecific `json:"typeSpecific"`
 }

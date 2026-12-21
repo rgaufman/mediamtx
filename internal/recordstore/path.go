@@ -156,7 +156,7 @@ func NewPathDecoder(format string) *PathDecoder {
 	re = strings.ReplaceAll(re, "%f", "([0-9]{6})")
 	re = strings.ReplaceAll(re, "%z", "(Z|\\+[0-9]{4}|-[0-9]{4})")
 	re = strings.ReplaceAll(re, "%s", "([0-9]{10})")
-	r := regexp.MustCompile(re)
+	r := regexp.MustCompile("^" + re + "$")
 
 	var groupMapping []string
 	cur := format

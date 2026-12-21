@@ -1,6 +1,6 @@
 //go:build linux
 
-package api //nolint:revive
+package api_test
 
 import (
 	"testing"

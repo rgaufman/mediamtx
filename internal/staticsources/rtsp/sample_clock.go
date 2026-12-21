@@ -23,7 +23,22 @@ var sampleClockNow = time.Now
 // retimed, so a single timestamp glitch does not switch a sound stream over for the session.
 const sampleClockUnderAdvances = 3
 
-// sampleClock times fixed-width audio (G.711, LPCM, G.726) by its payload samples
+// sampleClockHoldWindow is how long an AAC track is held to its sample count after an impossible
+// timestamp step before deciding whether the sender's stamps or that one step are wrong, and
+// sampleClockHoldStep is how far a step may part from its arrival interval and still be possible.
+const sampleClockHoldWindow = 2 * time.Second
+const sampleClockHoldStep = time.Second
+
+// sampleClockResyncLag is how far the sample-timed AAC output must fall behind arrival, for a whole
+// sampleClockResyncWindow, before the clock steps forward over the access units the sender never
+// sent. The window is half the hold window: with 2 s windows the replay of the Dahua AAC capture
+// reached 0.612 s of lag (the 200 ms threshold, two windows of growth and 0.1 s of burst jitter);
+// with 1 s windows the 10 minute replay peaks at 0.582 s.
+const sampleClockResyncLag = 200 * time.Millisecond
+const sampleClockResyncWindow = sampleClockHoldWindow / 2
+
+// sampleClock times audio whose payload carries its own sample count (G.711, LPCM, G.726, and
+// RFC 3640 AAC via its AU-header section) by those samples
 // when the sender's RTP timestamps contradict those samples and their arrival rate.
 //
 // For these codecs a packet's sample count is its payload bit length divided by the negotiated
@@ -66,11 +81,45 @@ type sampleClock struct {
 	over        int
 	overStarted time.Time
 	overSamples uint64
+
+	// RFC 3640 AAC (MPEG-4 Audio, not LATM): the sample count is the number of access units in
+	// the AU-header section times the frame length. aacFrameLength is 0 for the fixed-width codecs.
+	aacFrameLength  int
+	aacFirstHeader  int
+	aacFollowHeader int
+	holding         bool
+	holdStarted     time.Time
+	holdSamples     uint64
+	holdSteps       int
+
+	// AAC re-sync: lag is the arrival time since the clock was anchored minus the output time since
+	// it, summed packet by packet so a session of weeks cannot overflow or wrap.
+	lagTracking bool
+	lag         time.Duration
+	lagMin      time.Duration
+	lagWindow   time.Time
+	lagSeen     bool
+	resyncs     uint64
 }
 
 // newSampleClock returns nil for a format whose sample count cannot be read off its payload.
 func newSampleClock(forma format.Format) *sampleClock {
 	switch forma := forma.(type) {
+	case *format.MPEG4Audio:
+		// Without an AudioSpecificConfig and AU-header lengths there is nothing to count.
+		if forma.Config == nil || forma.SizeLength <= 0 || forma.IndexLength < 0 || forma.IndexDeltaLength < 0 {
+			return nil
+		}
+		frameLength := 1024
+		if forma.Config.FrameLengthFlag {
+			frameLength = 960
+		}
+		return &sampleClock{
+			clockRate:       forma.ClockRate(),
+			aacFrameLength:  frameLength,
+			aacFirstHeader:  forma.SizeLength + forma.IndexLength,
+			aacFollowHeader: forma.SizeLength + forma.IndexDeltaLength,
+		}
 	case *format.G711:
 		return &sampleClock{bitsPerSample: 8 * forma.ChannelCount, clockRate: forma.ClockRate()}
 	case *format.LPCM:
@@ -84,16 +133,51 @@ func newSampleClock(forma format.Format) *sampleClock {
 	return nil
 }
 
-func (c *sampleClock) process(pkt *rtp.Packet) {
+// samplesOf returns the number of samples a payload carries, or false when it cannot say.
+func (c *sampleClock) samplesOf(payload []byte) (uint32, bool) {
+	if c.aacFrameLength > 0 {
+		return c.aacSamples(payload)
+	}
 	if c.bitsPerSample <= 0 {
-		return
+		return 0, false
 	}
 	// A packed G726 codeword cannot straddle RTP packets. Do not invent a
 	// fractional sample when an invalid payload does not align to its codewords.
-	if len(pkt.Payload)*8%c.bitsPerSample != 0 {
+	if len(payload)*8%c.bitsPerSample != 0 {
+		return 0, false
+	}
+	return uint32(len(payload) * 8 / c.bitsPerSample), true
+}
+
+// aacSamples counts the access units named by an RFC 3640 AU-header section (16 bits of
+// AU-headers-length in bits, then the headers) and multiplies by the frame length. A section
+// whose length does not split into whole headers, or does not fit the payload, has no count.
+func (c *sampleClock) aacSamples(payload []byte) (uint32, bool) {
+	if len(payload) < 2 {
+		return 0, false
+	}
+	headerBits := int(payload[0])<<8 | int(payload[1])
+	if headerBits < c.aacFirstHeader || 2+(headerBits+7)/8 > len(payload) {
+		return 0, false
+	}
+	rest := headerBits - c.aacFirstHeader
+	if c.aacFollowHeader <= 0 {
+		if rest != 0 {
+			return 0, false
+		}
+		return uint32(c.aacFrameLength), true
+	}
+	if rest%c.aacFollowHeader != 0 {
+		return 0, false
+	}
+	return uint32(1+rest/c.aacFollowHeader) * uint32(c.aacFrameLength), true
+}
+
+func (c *sampleClock) process(pkt *rtp.Packet) {
+	samples, ok := c.samplesOf(pkt.Payload)
+	if !ok {
 		return
 	}
-	samples := uint32(len(pkt.Payload) * 8 / c.bitsPerSample)
 	now := sampleClockNow()
 
 	if !c.initialized {
@@ -107,7 +191,7 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 
 	// duplicate or reordered packet: place it relative to the newest one, keep the state.
 	if step == 0 || step >= 0x8000 {
-		if c.active {
+		if c.active || c.holding {
 			back := uint32(c.prevSeq - pkt.SequenceNumber)
 			pkt.Timestamp = c.prevOut - back*samples
 			c.retimed++
@@ -116,6 +200,7 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 	}
 
 	in := pkt.Timestamp
+	justActivated := false
 
 	if !c.active {
 		expected := int64(c.prevSamples) * int64(step)
@@ -150,15 +235,22 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 			c.over = 0
 		}
 
-		if c.under >= sampleClockUnderAdvances || overAdvances {
+		if c.under >= sampleClockUnderAdvances || overAdvances || c.impossibleSteps(step, now, int64(int32(in-c.prevIn))) {
 			c.active = true
+			justActivated = true
+			c.holding = false
 			c.lastReport = sampleClockNow()
 			c.onStart(c.prevSamples, in-c.prevIn)
 		}
 	}
 
-	if c.active {
+	if c.active || c.holding {
 		pkt.Timestamp = c.prevOut + c.prevSamples*uint32(step)
+	}
+	if c.aacFrameLength > 0 {
+		c.resync(pkt, step, now, justActivated)
+	}
+	if c.active {
 		c.retimed++
 
 		if now := sampleClockNow(); now.Sub(c.lastReport) >= sampleClockReportEvery {
@@ -171,6 +263,98 @@ func (c *sampleClock) process(pkt *rtp.Packet) {
 	c.prevArrival = now
 }
 
+// impossibleSteps reports whether an AAC sender keeps stamping steps that cannot be real: more than
+// sampleClockHoldStep ahead of the time that passed since the previous packet, or backwards by as
+// much. From the first such step the track is held to its sample count, so no reader ever sees the
+// jump. After sampleClockHoldWindow, sampleClockUnderAdvances or more of them, with the samples
+// arriving at no more than 1/0.65 of the clock rate, mean the stamps are wrong for good. Fewer mean
+// the sender stepped its clock once, and the hold ends: the track continues on the sender's stamps.
+// A sender slower than its clock is retimed too, because resync steps over what it never sent: the
+// second stream of the recorder below makes the same jumps at 48 percent of its clock rate.
+//
+// Measured on a camera behind a Dahua recorder,
+// 21 Dec 2026: two MPEG4-GENERIC/64000 tracks, one 1024-sample access unit per packet at about 59
+// packets a second, stamp 1024 on three of every five packets and 1024 + 0x400000 (65 s) on the
+// other two (never consecutive, so the consecutive over-advance trigger cannot see it). The recorder
+// reset about 1734 times an hour. Holding matters: tx.22 let the jumps of the first 2 s through, and
+// the audio of every file then began 47 minutes after its video.
+//
+// It is blind to wrong steps under sampleClockHoldStep, and to a sender that is also much faster
+// than its clock. Fixed-width codecs keep their own two triggers only.
+func (c *sampleClock) impossibleSteps(step uint16, now time.Time, advance int64) bool {
+	if c.aacFrameLength == 0 || c.clockRate <= 0 {
+		return false
+	}
+	stamped := time.Duration(advance) * time.Second / time.Duration(c.clockRate)
+	impossible := stamped-now.Sub(c.prevArrival) > sampleClockHoldStep || stamped < -sampleClockHoldStep
+	if !c.holding {
+		if !impossible {
+			return false
+		}
+		c.holding = true
+		c.holdStarted = c.prevArrival
+		c.holdSamples = 0
+		c.holdSteps = 0
+	}
+	c.holdSamples += uint64(c.prevSamples) * uint64(step)
+	if impossible {
+		c.holdSteps++
+	}
+
+	elapsed := now.Sub(c.holdStarted)
+	if elapsed < sampleClockHoldWindow {
+		return false
+	}
+	c.holding = false
+	expectedArrival := time.Duration(c.holdSamples) * time.Second / time.Duration(c.clockRate)
+	return c.holdSteps >= sampleClockUnderAdvances && elapsed >= expectedArrival*65/100
+}
+
+// resync steps a sample-timed AAC clock forward over the access units its sender never sent. It
+// measures the lag of the output clock behind arrival, from the packet before the hold started
+// (whose output stamp is the anchor), and takes the smallest lag over each sampleClockResyncWindow of
+// arrival. A lag that persists for the whole window is a real gap and the next stamp is moved
+// forward by it; a late packet or a TCP burst has a packet in the window with no lag, so it moves
+// nothing. The clock never steps backwards.
+//
+// Measured on the same Dahua recorder, 21 Dec 2026: about
+// 59.4 access units a second against the 62.5 its 64000 Hz clock implies, so the sample count fell
+// 5 to 8 percent behind real time and the audio-to-video offset moved 46 s in 9.5 minutes.
+//
+// It is blind to a gap under sampleClockResyncLag, to a sender that sends faster than its clock
+// (the output leads and stays there), and to the packets before the verdict: a hold that is
+// released as a one-off clock step never steps.
+func (c *sampleClock) resync(pkt *rtp.Packet, step uint16, now time.Time, justActivated bool) {
+	if c.clockRate <= 0 || (!c.active && !c.holding) {
+		c.lagTracking = false
+		return
+	}
+	if !c.lagTracking {
+		c.lagTracking, c.lag, c.lagSeen = true, 0, false
+	}
+	c.lag += now.Sub(c.prevArrival) - samplesDuration(uint64(c.prevSamples)*uint64(step), c.clockRate)
+	if !c.lagSeen {
+		// The window runs from its first packet: a stall just before it must not count towards it,
+		// or that one late packet would be the whole window.
+		c.lagMin, c.lagSeen, c.lagWindow = c.lag, true, now
+	}
+	c.lagMin = min(c.lagMin, c.lag)
+	if !c.active || justActivated || now.Sub(c.lagWindow) < sampleClockResyncWindow {
+		return
+	}
+	if c.lagMin > sampleClockResyncLag {
+		forward := uint64(c.lagMin) * uint64(c.clockRate) / uint64(time.Second)
+		pkt.Timestamp += uint32(forward)
+		c.lag -= samplesDuration(forward, c.clockRate)
+		c.resyncs++
+	}
+	c.lagSeen = false
+}
+
+func samplesDuration(samples uint64, clockRate int) time.Duration {
+	return time.Duration(samples) * time.Second / time.Duration(clockRate)
+}
+
 func (c *sampleClock) remember(pkt *rtp.Packet, in uint32, samples uint32) {
 	c.prevSeq = pkt.SequenceNumber
 	c.prevIn = in
@@ -179,7 +363,7 @@ func (c *sampleClock) remember(pkt *rtp.Packet, in uint32, samples uint32) {
 }
 
 // timestampRepairSource is the RTSP client as rtsp.ToStream sees it, with a sampleClock in
-// front of every G.711 / LPCM / G.726 format and a wallClock in front of every audio and video format
+// front of every G.711 / LPCM / G.726 / MPEG-4 Audio (AAC) format and a wallClock in front of every audio and video format
 // (sample repair disables sender-report correction for that track). Everything downstream
 // (recorder, HLS, WebRTC, RTSP readers) receives the repaired timestamps.
 type timestampRepairSource struct {

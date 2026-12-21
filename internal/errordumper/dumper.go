@@ -8,6 +8,9 @@ import (
 
 const (
 	callbackPeriod = 1 * time.Second
+
+	// reportPeriod is the minimum time between two reports of one path (TetherX, see TETHERX.md).
+	reportPeriod = 60 * time.Second
 )
 
 // Dumper is a counter that periodically invokes a callback if errors were added.
@@ -18,6 +21,7 @@ type Dumper struct {
 	counter    uint64
 	absCounter uint64
 	last       error
+	lastReport time.Time
 
 	terminate chan struct{}
 	done      chan struct{}
@@ -31,7 +35,7 @@ func (c *Dumper) Start() {
 	go c.run()
 }
 
-// Stop stops the counter.
+// Stop stops the counter. Errors not yet reported are reported first.
 func (c *Dumper) Stop() {
 	close(c.terminate)
 	<-c.done
@@ -53,6 +57,23 @@ func (c *Dumper) Get() uint64 {
 	return c.absCounter
 }
 
+// report invokes the callback if errors are pending and either now is at least
+// reportPeriod after the previous report, or force is set.
+func (c *Dumper) report(now time.Time, force bool) {
+	c.mutex.Lock()
+	if c.counter == 0 || (!force && now.Sub(c.lastReport) < reportPeriod) {
+		c.mutex.Unlock()
+		return
+	}
+	var counter uint64
+	counter, c.counter = c.counter, 0
+	last := c.last
+	c.lastReport = now
+	c.mutex.Unlock()
+
+	c.OnReport(counter, last)
+}
+
 func (c *Dumper) run() {
 	defer close(c.done)
 
@@ -62,18 +83,11 @@ func (c *Dumper) run() {
 	for {
 		select {
 		case <-c.terminate:
+			c.report(time.Now(), true)
 			return
 
 		case <-t.C:
-			c.mutex.Lock()
-			var counter uint64
-			counter, c.counter = c.counter, 0
-			last := c.last
-			c.mutex.Unlock()
-
-			if counter != 0 {
-				c.OnReport(counter, last)
-			}
+			c.report(time.Now(), false)
 		}
 	}
 }

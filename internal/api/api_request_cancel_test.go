@@ -1,4 +1,4 @@
-package api //nolint:revive
+package api_test
 
 import (
 	"bufio"
@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/bluenviron/mediamtx/internal/api"
 	"github.com/bluenviron/mediamtx/internal/conf"
 	"github.com/bluenviron/mediamtx/internal/defs"
 	"github.com/bluenviron/mediamtx/internal/test"
@@ -73,8 +74,8 @@ var requestCancelEndpoints = []string{
 	"/v3/paths/static-sources/get/mypath",
 }
 
-func startBlockingAPI(t *testing.T, pm *blockingPathManager) *API {
-	api := &API{
+func startBlockingAPI(t *testing.T, pm *blockingPathManager) *api.API {
+	a := &api.API{
 		Address:      "localhost:9997",
 		ReadTimeout:  conf.Duration(10 * time.Second),
 		WriteTimeout: conf.Duration(10 * time.Second),
@@ -82,8 +83,8 @@ func startBlockingAPI(t *testing.T, pm *blockingPathManager) *API {
 		PathManager:  pm,
 		Parent:       &testParent{},
 	}
-	require.NoError(t, api.Initialize())
-	return api
+	require.NoError(t, a.Initialize())
+	return a
 }
 
 // sendBlockedRequest opens a raw connection, sends a GET and waits until the
@@ -110,8 +111,8 @@ func TestAPIPathReadCancelledOnClientDisconnect(t *testing.T) {
 	for _, path := range requestCancelEndpoints {
 		t.Run(path, func(t *testing.T) {
 			pm := newBlockingPathManager()
-			api := startBlockingAPI(t, pm)
-			defer api.Close()
+			a := startBlockingAPI(t, pm)
+			defer a.Close()
 
 			conn := sendBlockedRequest(t, pm, path)
 			conn.Close()
@@ -128,22 +129,22 @@ func TestAPIPathReadCancelledOnClientDisconnect(t *testing.T) {
 
 func TestAPIPathReadCancelledOnAPIClose(t *testing.T) {
 	pm := newBlockingPathManager()
-	api := startBlockingAPI(t, pm)
+	a := startBlockingAPI(t, pm)
 
 	conn := sendBlockedRequest(t, pm, "/v3/paths/list")
 	defer conn.Close()
 
 	closed := make(chan struct{})
 	go func() {
-		api.Close()
+		a.Close()
 		close(closed)
 	}()
 
 	select {
 	case err := <-pm.cancelled:
 		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(2 * time.Second):
-		t.Fatal("path read was not cancelled within 2s of the API closing")
+	case <-time.After(4 * time.Second): // the HTTP server first gives running requests 2 s to finish
+		t.Fatal("path read was not cancelled within 4s of the API closing")
 	}
 
 	select {

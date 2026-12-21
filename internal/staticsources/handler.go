@@ -60,8 +60,8 @@ type handlerPathManager interface {
 
 type handlerParent interface {
 	logger.Writer
-	StaticSourceHandlerSetReady(context.Context, defs.PathSourceStaticSetReadyReq)
-	StaticSourceHandlerSetNotReady(context.Context, defs.PathSourceStaticSetNotReadyReq)
+	StaticSourceHandlerSetReady(context.Context, defs.PathSourceStaticSetReadyReq) defs.PathSourceStaticSetReadyRes
+	StaticSourceHandlerSetNotReady(context.Context)
 }
 
 // Handler is a static source handler.
@@ -81,20 +81,22 @@ type Handler struct {
 	PathManager        handlerPathManager
 	Parent             handlerParent
 
-	ctx       context.Context
-	ctxCancel func()
-	instance  staticSource
-	running   bool
-	query     string
-	created   time.Time
-	mutex     sync.RWMutex
-	state     defs.APIStaticSourceState
-	lastError string
+	ctx              context.Context
+	ctxCancel        func()
+	instance         staticSource
+	running          bool
+	query            string
+	created          time.Time
+	mutex            sync.RWMutex
+	state            defs.APIStaticSourceState
+	lastError        string
+	lastErrorMessage string
+	lastErrorTime    *time.Time
+	errorCount       uint64
 
 	// in
-	chReloadConf          chan *conf.Path
-	chInstanceSetReady    chan defs.PathSourceStaticSetReadyReq
-	chInstanceSetNotReady chan defs.PathSourceStaticSetNotReadyReq
+	chReloadConf       chan *conf.Path
+	chInstanceSetReady chan defs.PathSourceStaticSetReadyReq
 
 	// out
 	done chan struct{}
@@ -104,7 +106,6 @@ type Handler struct {
 func (s *Handler) Initialize() {
 	s.chReloadConf = make(chan *conf.Path)
 	s.chInstanceSetReady = make(chan defs.PathSourceStaticSetReadyReq)
-	s.chInstanceSetNotReady = make(chan defs.PathSourceStaticSetNotReadyReq)
 	s.created = time.Now()
 	s.state = defs.APIStaticSourceStateIdle
 
@@ -135,7 +136,9 @@ func (s *Handler) Initialize() {
 			Parent:       s,
 		}
 
-	case strings.HasPrefix(s.Conf.Source, "http://") ||
+	case strings.HasPrefix(s.Conf.Source, "hls://") ||
+		strings.HasPrefix(s.Conf.Source, "hlss://") ||
+		strings.HasPrefix(s.Conf.Source, "http://") ||
 		strings.HasPrefix(s.Conf.Source, "https://"):
 		s.instance = &sshls.Source{
 			DumpPackets: s.DumpPackets,
@@ -282,32 +285,50 @@ func (s *Handler) run() {
 
 	recreate()
 
-	recreating := false
+	type runState int
+
+	const (
+		runStateStarting runState = iota
+		runStateReady
+		runStateRecreating
+	)
+
+	state := runStateStarting
 	recreateTimer := emptyTimer()
 
 	for {
 		select {
 		case err := <-runErr:
 			runCtxCancel()
-			s.instance.Log(logger.Error, err.Error())
+			message := err.Error()
+			now := time.Now()
+			s.instance.Log(logger.Error, "%s", message)
 
 			s.mutex.Lock()
 			s.state = defs.APIStaticSourceStateError
-			s.lastError = err.Error()
+			s.lastError = message
+			s.lastErrorMessage = message
+			s.lastErrorTime = &now
+			s.errorCount++
 			s.mutex.Unlock()
 
-			recreating = true
+			if state == runStateReady {
+				s.Parent.StaticSourceHandlerSetNotReady(s.ctx)
+			}
+
+			state = runStateRecreating
 			recreateTimer = time.NewTimer(retryPause)
 
 		case req := <-s.chInstanceSetReady:
-			s.Parent.StaticSourceHandlerSetReady(s.ctx, req)
-
-		case req := <-s.chInstanceSetNotReady:
-			s.Parent.StaticSourceHandlerSetNotReady(s.ctx, req)
+			res := s.Parent.StaticSourceHandlerSetReady(s.ctx, req)
+			if res.Err == nil {
+				state = runStateReady
+			}
+			req.Res <- res
 
 		case newConf := <-s.chReloadConf:
 			s.Conf = newConf
-			if !recreating {
+			if state != runStateRecreating {
 				cReloadConf := runReloadConf
 				cInnerCtx := runCtx
 				go func() {
@@ -320,10 +341,10 @@ func (s *Handler) run() {
 
 		case <-recreateTimer.C:
 			recreate()
-			recreating = false
+			state = runStateStarting
 
 		case <-s.ctx.Done():
-			if !recreating {
+			if state != runStateRecreating {
 				runCtxCancel()
 				<-runErr //nolint:errcheck
 			}
@@ -361,11 +382,14 @@ func (s *Handler) APIItem() *defs.APIStaticSource {
 	info := s.instance.Info()
 
 	return &defs.APIStaticSource{
-		Type:         s.instance.APISourceDescribe().Type,
-		State:        s.state,
-		LastError:    s.lastError,
-		Created:      s.created,
-		TypeSpecific: info.TypeSpecific,
+		Type:             s.instance.APISourceDescribe().Type,
+		State:            s.state,
+		LastError:        s.lastError,
+		LastErrorMessage: s.lastErrorMessage,
+		LastErrorTime:    s.lastErrorTime,
+		ErrorCount:       s.errorCount,
+		Created:          s.created,
+		TypeSpecific:     info.TypeSpecific,
 	}
 }
 
@@ -378,16 +402,6 @@ func (s *Handler) SetReady(req defs.PathSourceStaticSetReadyReq) defs.PathSource
 
 	case <-s.ctx.Done():
 		return defs.PathSourceStaticSetReadyRes{Err: fmt.Errorf("terminated")}
-	}
-}
-
-// SetNotReady is called by a staticSource.
-func (s *Handler) SetNotReady(req defs.PathSourceStaticSetNotReadyReq) {
-	req.Res = make(chan struct{})
-	select {
-	case s.chInstanceSetNotReady <- req:
-		<-req.Res
-	case <-s.ctx.Done():
 	}
 }
 

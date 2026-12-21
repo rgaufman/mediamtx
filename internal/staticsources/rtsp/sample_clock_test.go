@@ -3,10 +3,13 @@ package rtsp
 import (
 	"encoding/json"
 	"os"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/bluenviron/gortsplib/v5/pkg/format"
+	"github.com/bluenviron/mediacommon/v2/pkg/codecs/mpeg4audio"
 	"github.com/pion/rtp"
 	"github.com/stretchr/testify/require"
 )
@@ -121,8 +124,273 @@ func TestSampleClockKeepsReporting(t *testing.T) {
 	require.Equal(t, []uint64{3}, log.reports)
 }
 
-func TestSampleClockIgnoresCompressedAudio(t *testing.T) {
+func TestSampleClockMPEG4AudioNeedsItsAUHeaderLengths(t *testing.T) {
+	// A zero value has neither an AudioSpecificConfig nor AU-header lengths.
 	require.Nil(t, newSampleClock(&format.MPEG4Audio{}))
+	require.Nil(t, newSampleClock(&format.MPEG4Audio{Config: &mpeg4audio.AudioSpecificConfig{Type: 2, SampleRate: 64000, ChannelConfig: 1}}))
+	// LATM is a different format and has no AU-header section to count.
+	require.Nil(t, newSampleClock(&format.MPEG4AudioLATM{}))
+	require.NotNil(t, newSampleClock(jumpingAACFormat()))
+}
+
+func jumpingAACFormat() *format.MPEG4Audio {
+	return &format.MPEG4Audio{
+		PayloadTyp:       97,
+		Config:           &mpeg4audio.AudioSpecificConfig{Type: mpeg4audio.ObjectTypeAACLC, SampleRate: 64000, ChannelConfig: 1},
+		SizeLength:       13,
+		IndexLength:      3,
+		IndexDeltaLength: 3,
+	}
+}
+
+// aacPayload builds an RFC 3640 AAC-hbr payload of the given total length holding one access unit.
+func aacPayload(length int) []byte {
+	payload := make([]byte, length)
+	payload[0], payload[1] = 0x00, 0x10
+	size := length - 4
+	payload[2], payload[3] = byte(size>>5), byte(size<<3)
+	return payload
+}
+
+type aacRecord struct {
+	seq       uint16
+	timestamp uint32
+	arrival   time.Time
+	length    int
+}
+
+// loadJumpingAAC reads the audio records of the Dahua AAC capture, grouped by RTP channel.
+func loadJumpingAAC(t *testing.T) map[int][]aacRecord {
+	return loadAACTiming(t, "testdata/dahua_aac_jump_timing.csv")
+}
+
+func loadAACTiming(t *testing.T, path string) map[int][]aacRecord {
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	byChannel := map[int][]aacRecord{}
+	for i, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if i == 0 {
+			continue
+		}
+		f := strings.Split(line, ",")
+		require.Len(t, f, 5, line)
+		channel, err := strconv.Atoi(f[0])
+		require.NoError(t, err)
+		seq, err := strconv.ParseUint(f[1], 10, 16)
+		require.NoError(t, err)
+		ts, err := strconv.ParseUint(f[2], 10, 32)
+		require.NoError(t, err)
+		arrival, err := strconv.ParseFloat(f[3], 64)
+		require.NoError(t, err)
+		length, err := strconv.Atoi(f[4])
+		require.NoError(t, err)
+		byChannel[channel] = append(byChannel[channel], aacRecord{
+			seq: uint16(seq), timestamp: uint32(ts), length: length,
+			arrival: time.Unix(0, 0).Add(time.Duration(arrival * float64(time.Second))),
+		})
+	}
+	return byChannel
+}
+
+type aacRun struct {
+	out         []uint32
+	activeAt    int // index of the first packet processed while active, -1 if never
+	activeAfter time.Duration
+	starts      int
+}
+
+func runAAC(t *testing.T, records []aacRecord, stamp func(i int, r aacRecord) uint32) aacRun {
+	clock, log := newTestSampleClock(t, jumpingAACFormat())
+	var now time.Time
+	sampleClockNow = func() time.Time { return now }
+	t.Cleanup(func() { sampleClockNow = time.Now })
+	run := aacRun{activeAt: -1}
+	for i, r := range records {
+		now = r.arrival
+		pkt := &rtp.Packet{Header: rtp.Header{SequenceNumber: r.seq, Timestamp: stamp(i, r)}, Payload: aacPayload(r.length)}
+		clock.process(pkt)
+		if clock.active && run.activeAt < 0 {
+			run.activeAt = i
+			run.activeAfter = r.arrival.Sub(records[0].arrival)
+		}
+		run.out = append(run.out, pkt.Timestamp)
+	}
+	run.starts = len(log.starts)
+	return run
+}
+
+// Captured from a camera behind a Dahua recorder, 21 Dec 2026:
+// two MPEG4-GENERIC/64000 tracks whose timestamps step 1024 on three of every five packets and
+// 1024 + 0x400000 on the other two, while the packets arrive at real time.
+func TestSampleClockRetimesJumpingAACByItsSampleCount(t *testing.T) {
+	for channel, records := range loadJumpingAAC(t) {
+		t.Run(strconv.Itoa(channel), func(t *testing.T) {
+			require.Greater(t, len(records), 3000)
+			run := runAAC(t, records, func(_ int, r aacRecord) uint32 { return r.timestamp })
+
+			require.GreaterOrEqual(t, run.activeAt, 0, "never retimed")
+			require.Less(t, run.activeAfter, 3*time.Second)
+			require.Equal(t, 1, run.starts)
+			for i := run.activeAt + 1; i < len(run.out); i++ {
+				step := records[i].seq - records[i-1].seq
+				// One sequence step is 1024 samples, plus the odd forward re-sync step over the
+				// access units the camera never sent; never a jump of a second or more.
+				delta := run.out[i] - run.out[i-1]
+				require.GreaterOrEqual(t, delta, uint32(step)*1024, "packet %d", i)
+				require.Less(t, delta, uint32(64000), "packet %d", i)
+			}
+			for i := 1; i < len(run.out); i++ {
+				require.Less(t, run.out[i]-run.out[i-1], uint32(64000), "packet %d", i)
+			}
+
+			// No jump may get out, not even before the verdict: tx.22 let 2 s of them through, and
+			// every file's audio began 47 minutes after its video.
+			for i := range run.activeAt + 1 {
+				require.Equal(t, uint32(records[i].seq-records[0].seq)*1024, run.out[i]-run.out[0], "packet %d", i)
+			}
+
+			last := len(records) - 1
+			wall := records[last].arrival.Sub(records[run.activeAt].arrival).Seconds()
+			clockSeconds := float64(run.out[last]-run.out[run.activeAt]) / 64000
+			ratio := clockSeconds / wall
+			t.Logf("channel %d: active after %v (packet %d), output clock %.1f s over %.1f s wall, ratio %.3f",
+				channel, run.activeAfter, run.activeAt, clockSeconds, wall, ratio)
+			require.InDelta(t, 1.0, ratio, 0.1)
+		})
+	}
+}
+
+// The second stream of the same recorder makes the same jumps, but sends 30 access units a second
+// where its 64000 Hz clock implies 62.5. A verdict that also asked for the clock's own packet rate
+// released the hold every 2 s and let the jumps through (17 recording resets a minute).
+func TestSampleClockRetimesAACJumpsOfASlowSender(t *testing.T) {
+	for channel, records := range loadAACTiming(t, "testdata/dahua_aac_jump_slow_timing.csv") {
+		t.Run(strconv.Itoa(channel), func(t *testing.T) {
+			require.Greater(t, len(records), 1700)
+			run := runAAC(t, records, func(_ int, r aacRecord) uint32 { return r.timestamp })
+			require.GreaterOrEqual(t, run.activeAt, 0, "never retimed")
+			require.Equal(t, 1, run.starts)
+
+			var maxLag float64
+			for i := 1; i < len(run.out); i++ {
+				require.Positive(t, int32(run.out[i]-run.out[i-1]), "packet %d", i)
+				lag := records[i].arrival.Sub(records[0].arrival).Seconds() - float64(run.out[i]-run.out[0])/64000
+				require.Greater(t, lag, -0.6, "packet %d", i)
+				maxLag = max(maxLag, lag)
+			}
+			t.Logf("channel %d: max lag %.3f s", channel, maxLag)
+			// Up to 2 s held, 1 s for the first re-sync window, at half the clock's rate.
+			require.Less(t, maxLag, 1.8)
+		})
+	}
+}
+
+// The same packets and arrival times with the timestamps a correct sender would stamp.
+func TestSampleClockLeavesCorrectAACAlone(t *testing.T) {
+	for channel, records := range loadJumpingAAC(t) {
+		t.Run(strconv.Itoa(channel), func(t *testing.T) {
+			base := records[0].timestamp
+			stamp := func(_ int, r aacRecord) uint32 { return base + uint32(r.seq-records[0].seq)*1024 }
+			run := runAAC(t, records, stamp)
+			require.Equal(t, -1, run.activeAt)
+			for i, r := range records {
+				require.Equal(t, stamp(i, r), run.out[i])
+			}
+		})
+	}
+}
+
+// A sender that steps its clock once, forwards or backwards, is otherwise right. tx.22 retimed
+// a healthy camera on the same recorder for the whole session; a single step in
+// the rate window reproduces that.
+func TestSampleClockLeavesOneAACClockStepAlone(t *testing.T) {
+	records := loadJumpingAAC(t)[2]
+	minute := uint32(60 * 64000)
+	for name, jump := range map[string]uint32{"forwards": minute, "backwards": -minute} {
+		t.Run(name, func(t *testing.T) {
+			stamp := func(i int, r aacRecord) uint32 {
+				ts := records[0].timestamp + uint32(r.seq-records[0].seq)*1024
+				if i >= 200 {
+					ts += jump
+				}
+				return ts
+			}
+			run := runAAC(t, records, stamp)
+			require.Equal(t, -1, run.activeAt)
+			// The step reaches readers once, at most the hold window later, and nothing else changes.
+			released := records[200].arrival.Add(sampleClockHoldWindow + 100*time.Millisecond)
+			for i, r := range records {
+				if i < 200 || r.arrival.After(released) {
+					require.Equal(t, stamp(i, r), run.out[i], "packet %d", i)
+				}
+			}
+		})
+	}
+}
+
+// Real silence suppression: the sender stops for ten seconds and the RTP clock jumps forward by
+// the whole gap, while few packets arrive. Fewer samples than the clock rate is not a fault.
+func TestSampleClockLeavesAACSilenceGapAlone(t *testing.T) {
+	records := loadJumpingAAC(t)[2]
+	var gapped []aacRecord
+	var ts uint32 = 1000
+	at := records[0].arrival
+	for i := range 400 {
+		seq := records[0].seq + uint16(i)
+		if i == 200 {
+			ts += 10 * 64000
+			at = at.Add(10 * time.Second)
+		}
+		gapped = append(gapped, aacRecord{seq: seq, timestamp: ts, arrival: at, length: 200})
+		ts += 1024
+		at = at.Add(16 * time.Millisecond)
+	}
+	// 1024 samples per 16 ms is 64000 samples per second: a clean stream around the gap.
+	run := runAAC(t, gapped, func(_ int, r aacRecord) uint32 { return r.timestamp })
+	require.Equal(t, -1, run.activeAt)
+
+	// A sparse stream (one packet every 200 ms, 5120 samples per second, 8 percent of the clock rate).
+	var sparse []aacRecord
+	ts, at = 0, records[0].arrival
+	for i := range 100 {
+		sparse = append(sparse, aacRecord{seq: uint16(i), timestamp: ts, arrival: at, length: 200})
+		ts += 1024 * 12 // sender stamps the silence it skipped
+		at = at.Add(200 * time.Millisecond)
+	}
+	run = runAAC(t, sparse, func(_ int, r aacRecord) uint32 { return r.timestamp })
+	require.Equal(t, -1, run.activeAt)
+}
+
+func TestSampleClockCountsAACAccessUnits(t *testing.T) {
+	forma := jumpingAACFormat()
+	forma.Config.FrameLengthFlag = true
+	clock := newSampleClock(forma)
+	require.NotNil(t, clock)
+
+	samples := func(payload []byte) (uint32, bool) { return clock.samplesOf(payload) }
+
+	// two access units: first header 16 bits, second 16 bits.
+	two := []byte{0x00, 0x20, 0x00, 0x28, 0x00, 0x30, 1, 2, 3, 4, 5, 6}
+	n, ok := samples(two)
+	require.True(t, ok)
+	require.Equal(t, uint32(2*960), n)
+
+	forma.Config.FrameLengthFlag = false
+	clock = newSampleClock(forma)
+	n, ok = clock.samplesOf(two)
+	require.True(t, ok)
+	require.Equal(t, uint32(2*1024), n)
+
+	for name, payload := range map[string][]byte{
+		"empty":           {},
+		"one byte":        {0x00},
+		"zero headers":    {0x00, 0x00, 1, 2},
+		"partial header":  {0x00, 0x11, 0x00, 0x00},
+		"header past end": {0x00, 0x20, 0x00, 0x28},
+	} {
+		_, ok := clock.samplesOf(payload)
+		require.False(t, ok, name)
+	}
 }
 
 // Raw Parking camera RTP, 2026-10-19, captured before MediaMTX/FFmpeg. The
@@ -239,4 +507,95 @@ func TestSampleClockIgnoresMalformedPackedG726Payload(t *testing.T) {
 	require.Equal(t, []uint32{0, 0, 0, 0, 0}, out)
 	require.False(t, clock.initialized)
 	require.Empty(t, log.starts)
+}
+
+// repeatJumpingAAC plays a capture back to back, continuing the sequence numbers, the arrival
+// times and the camera's own stamp pattern across every repeat.
+func repeatJumpingAAC(records []aacRecord, repeats int) []aacRecord {
+	n := len(records)
+	gap := records[n-1].arrival.Sub(records[0].arrival) / time.Duration(n-1)
+	span := records[n-1].arrival.Sub(records[0].arrival) + gap
+	seqSpan := records[n-1].seq - records[0].seq + 1
+	// The stamp step into the first packet of a repeat is the one the pattern has into packet 5.
+	seam := records[5].timestamp - records[4].timestamp
+	var out []aacRecord
+	stamp := records[0].timestamp
+	for r := range repeats {
+		for i, rec := range records {
+			if r > 0 || i > 0 {
+				if i == 0 {
+					stamp += seam
+				} else {
+					stamp += rec.timestamp - records[i-1].timestamp
+				}
+			}
+			rec.seq += uint16(r) * seqSpan
+			rec.arrival = rec.arrival.Add(time.Duration(r) * span)
+			rec.timestamp = stamp
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+// The camera delivers about 59.4 access units a second against the 62.5 its clock implies, so
+// the sample count alone falls 5 to 8 percent behind real time without bound (production: the
+// audio began 46 s from the video after 9.5 minutes). The missing frames are real gaps: the clock
+// must step forward over them and stay within 0.6 s of arrival, in both directions.
+func TestSampleClockKeepsJumpingAACWithinAHalfSecondOfArrivalForTenMinutes(t *testing.T) {
+	for channel, records := range loadJumpingAAC(t) {
+		t.Run(strconv.Itoa(channel), func(t *testing.T) {
+			replay := repeatJumpingAAC(records, 11)
+			run := runAAC(t, replay, func(_ int, r aacRecord) uint32 { return r.timestamp })
+			require.GreaterOrEqual(t, run.activeAt, 0, "never retimed")
+			require.Equal(t, 1, run.starts)
+			require.Greater(t, replay[len(replay)-1].arrival.Sub(replay[0].arrival), 10*time.Minute)
+
+			var maxLag, maxLead float64
+			resyncs := 0
+			var elapsed int64
+			for i := 1; i < len(replay); i++ {
+				delta := run.out[i] - run.out[i-1]
+				require.Positive(t, int32(delta), "packet %d", i)
+				elapsed += int64(int32(delta))
+				if i > run.activeAt && delta != uint32(replay[i].seq-replay[i-1].seq)*1024 {
+					resyncs++
+				}
+				lag := replay[i].arrival.Sub(replay[0].arrival).Seconds() - float64(elapsed)/64000
+				maxLag, maxLead = max(maxLag, lag), max(maxLead, -lag)
+				require.Less(t, lag, 0.6, "packet %d", i)
+				require.Less(t, -lag, 0.6, "packet %d", i)
+			}
+			require.Positive(t, resyncs)
+			t.Logf("channel %d: %d packets over %v, max lag %.3f s, max lead %.3f s, %d re-sync steps",
+				channel, len(replay), replay[len(replay)-1].arrival.Sub(replay[0].arrival), maxLag, maxLead, resyncs)
+		})
+	}
+}
+
+// The same faulty stamps at exact real time (1024 samples per 16 ms) with one 1.5 s network
+// stall and the burst that follows it: the clock is right, so no re-sync step may be made.
+func TestSampleClockDoesNotResyncAACAcrossANetworkStall(t *testing.T) {
+	stamps := repeatJumpingAAC(loadJumpingAAC(t)[2], 1)[:3000]
+	// Every position across two re-sync windows (63 packets each), including the packet right after
+	// a window ends, whose late arrival is then the first of its window.
+	for stallAt := 300; stallAt < 430; stallAt++ {
+		t.Run(strconv.Itoa(stallAt), func(t *testing.T) {
+			start := stamps[0].arrival
+			stallEnd := start.Add(time.Duration(stallAt)*16*time.Millisecond + 1500*time.Millisecond)
+			var records []aacRecord
+			for i, r := range stamps {
+				r.arrival = start.Add(time.Duration(i) * 16 * time.Millisecond)
+				if i >= stallAt && r.arrival.Before(stallEnd) {
+					r.arrival = stallEnd
+				}
+				records = append(records, r)
+			}
+			run := runAAC(t, records, func(_ int, r aacRecord) uint32 { return r.timestamp })
+			require.GreaterOrEqual(t, run.activeAt, 0, "never retimed")
+			for i := 1; i < len(records); i++ {
+				require.Equal(t, uint32(records[i].seq-records[i-1].seq)*1024, run.out[i]-run.out[i-1], "packet %d", i)
+			}
+		})
+	}
 }
