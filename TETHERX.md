@@ -1,5 +1,25 @@
 # TetherX camera validation and fork maintenance
 
+## Upstream sync, 22 December 2026
+
+Branch `tetherx-sync-3b90787a` replays the delta of `tetherx-sync-82aed711` (the source of
+1.22.1-tetherx.25 to .27) onto upstream main `3b90787a` (web UI, .deb packages, signing-only JWKS
+keys, gortsplib 5.8.0, gohlslib 2.4.10). Only `go.sum` conflicted. gortsplib is pinned to fork
+commit `d856ac38` (branch `tetherx-sync-d738b769`), which now also carries the provisioner's
+`gortsplib-lost-slices.patch` (tx.26) and `gortsplib-rtp-only-alive.patch` (tx.27) as commits. The
+provisioner still applies `gohlslib-part-duration.patch`; nothing ships from this branch until the
+recipe selects it.
+
+Each carried fix was rechecked for a network packet loss cause; none was one. The three Dahua AAC
+timing captures behind the sample clock (tx.23, tx.25) lost 0 of about 21,000 packets by sequence
+number and still jump by 0x400000, so the jumps come from the camera. The lost-slices fix is needed
+because networks lose packets: plain upstream gortsplib fails its test.
+
+OBSERVED on macOS arm64, Go 1.27.5, with `TMPDIR=/tmp/mtxt`: `go vet ./...` is clean and 72 packages
+pass. `TestSourceUDP/multicast_with_interface` hangs in `staticsources/rtp` and
+`staticsources/mpegts`, as on plain upstream on this machine. Not run: race suites, Linux ARM64, the
+fixture suite, a camera soak.
+
 ## Real-camera acceptance of the integrated source, 7 November 2026
 
 PROVEN: the [tx.14 identity/result ledger](contrib/tetherx/validation/tx14.json)

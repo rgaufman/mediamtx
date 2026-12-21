@@ -105,4 +105,4 @@ require (
 	gopkg.in/warnings.v0 v0.1.2 // indirect
 )
 
-replace github.com/bluenviron/gortsplib/v5 => github.com/rgaufman/gortsplib/v5 v5.7.1-0.20261221034842-536c78c85a30
+replace github.com/bluenviron/gortsplib/v5 => github.com/rgaufman/gortsplib/v5 v5.7.1-0.20261221233113-d856ac38c045
