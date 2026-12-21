@@ -41,8 +41,13 @@ type APIStaticSourceTypeSpecificRTSP struct {
 	InboundRTPPacketsLost uint64 `json:"inboundRTPPacketsLost"`
 	// inbound RTP packets that could not be processed
 	InboundRTPPacketsInError uint64 `json:"inboundRTPPacketsInError"`
+	// inbound RTP packets whose payload type is not declared in the SDP; also counted in
+	// inboundRTPPacketsInError
+	InboundRTPPacketsUnknownPayloadType uint64 `json:"inboundRTPPacketsUnknownPayloadType"`
 	// mean jitter of inbound RTP packets
 	InboundRTPPacketsJitter float64 `json:"inboundRTPPacketsJitter"`
+	// mean jitter in microseconds, normalized by each RTP format's clock rate
+	InboundRTPPacketsJitterUs *float64 `json:"inboundRTPPacketsJitterUs,omitempty"`
 	// inbound RTCP packets correctly received and processed
 	InboundRTCPPackets uint64 `json:"inboundRTCPPackets"`
 	// inbound RTCP packets that could not be processed
@@ -215,9 +220,12 @@ func (*APIStaticSourceTypeSpecificMoQ) apiStaticSourceTypeSpecific() {}
 
 // APIStaticSource is a static source.
 type APIStaticSource struct {
-	Created      time.Time                   `json:"created"`
-	State        APIStaticSourceState        `json:"state"`
-	LastError    string                      `json:"lastError"`
-	Type         APIPathSourceType           `json:"type"`
-	TypeSpecific APIStaticSourceTypeSpecific `json:"typeSpecific"`
+	Created          time.Time                   `json:"created"`
+	State            APIStaticSourceState        `json:"state"`
+	LastError        string                      `json:"lastError"`
+	LastErrorMessage string                      `json:"lastErrorMessage"`
+	LastErrorTime    *time.Time                  `json:"lastErrorTime"`
+	ErrorCount       uint64                      `json:"errorCount"`
+	Type             APIPathSourceType           `json:"type"`
+	TypeSpecific     APIStaticSourceTypeSpecific `json:"typeSpecific"`
 }

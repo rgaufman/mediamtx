@@ -30,6 +30,54 @@ func TestDumperReport(t *testing.T) {
 	}
 }
 
+func TestDumperRateLimit(t *testing.T) {
+	type report struct {
+		v    uint64
+		last string
+	}
+	var reports []report
+
+	c := &Dumper{
+		OnReport: func(v uint64, last error) {
+			reports = append(reports, report{v, last.Error()})
+		},
+	}
+
+	start := time.Now()
+	total := uint64(0)
+
+	// 5 errors per second for 3 minutes, checked every second.
+	for i := 0; i < 180; i++ {
+		for j := 0; j < 5; j++ {
+			c.Add(fmt.Errorf("err %d", i))
+			total++
+		}
+		c.report(start.Add(time.Duration(i)*time.Second), false)
+	}
+
+	// first occurrence is immediate, then one summary per 60 s
+	require.Equal(t, []report{
+		{5, "err 0"},
+		{300, "err 60"},
+		{300, "err 120"},
+	}, reports)
+
+	// the remaining errors are flushed on stop and the total is exact
+	c.report(start.Add(180*time.Second), true)
+	sum := uint64(0)
+	for _, r := range reports {
+		sum += r.v
+	}
+	require.Equal(t, total, sum)
+	require.Equal(t, total, c.Get())
+
+	// a new burst after a quiet period is reported promptly
+	reports = nil
+	c.Add(fmt.Errorf("new"))
+	c.report(start.Add(400*time.Second), false)
+	require.Equal(t, []report{{1, "new"}}, reports)
+}
+
 func TestDumperDoNotReport(t *testing.T) {
 	c := &Dumper{
 		OnReport: func(_ uint64, _ error) {

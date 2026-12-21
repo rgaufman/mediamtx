@@ -34,6 +34,7 @@ func PathHasSegments(ctx context.Context, pathConf *conf.Path, pathName string) 
 	recordPath, _ = filepath.Abs(recordPath)
 
 	commonPath := CommonPath(recordPath)
+	decoder := NewPathDecoder(recordPath)
 
 	err := filepath.WalkDir(commonPath, func(fpath string, info fs.DirEntry, err error) error {
 		if err != nil {
@@ -49,7 +50,8 @@ func PathHasSegments(ctx context.Context, pathConf *conf.Path, pathName string) 
 
 		if !info.IsDir() {
 			var pa Path
-			if pa.Decode(recordPath, fpath) {
+			ok := decoder.Decode(&pa, fpath)
+			if ok {
 				return errFound
 			}
 		}
@@ -73,6 +75,7 @@ func regexpPathFindPathsWithSegments(ctx context.Context, pathConf *conf.Path) m
 	recordPath, _ = filepath.Abs(recordPath)
 
 	commonPath := CommonPath(recordPath)
+	decoder := NewPathDecoder(recordPath)
 
 	ret := make(map[string]struct{})
 
@@ -87,7 +90,7 @@ func regexpPathFindPathsWithSegments(ctx context.Context, pathConf *conf.Path) m
 
 		if !info.IsDir() {
 			var pa Path
-			if ok := pa.Decode(recordPath, fpath); ok {
+			if ok := decoder.Decode(&pa, fpath); ok {
 				if err = conf.IsValidPathName(pa.Path); err == nil {
 					if pathConf.Regexp.FindStringSubmatch(pa.Path) != nil {
 						ret[pa.Path] = struct{}{}
@@ -169,6 +172,7 @@ func FindSegments(
 	recordPath, _ = filepath.Abs(recordPath)
 
 	commonPath := CommonPath(recordPath)
+	decoder := NewPathDecoder(recordPath)
 	var segments []*Segment
 
 	err := filepath.WalkDir(commonPath, func(fpath string, info fs.DirEntry, err error) error {
@@ -186,7 +190,7 @@ func FindSegments(
 
 		if !info.IsDir() {
 			var pa Path
-			ok := pa.Decode(recordPath, fpath)
+			ok := decoder.Decode(&pa, fpath)
 
 			// gather all segments that start before the end of the playback
 			if ok && (end == nil || !end.Before(pa.Start)) {

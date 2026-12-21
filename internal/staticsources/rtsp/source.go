@@ -118,18 +118,20 @@ func (s *Source) Info() defs.StaticSourceInfo {
 
 	return defs.StaticSourceInfo{
 		TypeSpecific: &defs.APIStaticSourceTypeSpecificRTSP{
-			RemoteAddr:                remoteAddr,
-			Transport:                 transport,
-			InboundBytes:              stats.InboundBytes,
-			InboundRTPPackets:         stats.InboundRTPPackets,
-			InboundRTPPacketsLost:     stats.InboundRTPPacketsLost,
-			InboundRTPPacketsInError:  stats.InboundRTPPacketsInError,
-			InboundRTPPacketsJitter:   stats.InboundRTPPacketsJitter,
-			InboundRTCPPackets:        stats.InboundRTCPPackets,
-			InboundRTCPPacketsInError: stats.InboundRTCPPacketsInError,
-			OutboundBytes:             stats.OutboundBytes,
-			OutboundRTPPackets:        stats.OutboundRTPPackets,
-			OutboundRTCPPackets:       stats.OutboundRTCPPackets,
+			RemoteAddr:                          remoteAddr,
+			Transport:                           transport,
+			InboundBytes:                        stats.InboundBytes,
+			InboundRTPPackets:                   stats.InboundRTPPackets,
+			InboundRTPPacketsLost:               stats.InboundRTPPacketsLost,
+			InboundRTPPacketsInError:            stats.InboundRTPPacketsInError,
+			InboundRTPPacketsUnknownPayloadType: stats.InboundRTPPacketsUnknownPayloadType,
+			InboundRTPPacketsJitter:             stats.InboundRTPPacketsJitter,
+			InboundRTPPacketsJitterUs:           stats.InboundRTPPacketsJitterUs,
+			InboundRTCPPackets:                  stats.InboundRTCPPackets,
+			InboundRTCPPacketsInError:           stats.InboundRTCPPacketsInError,
+			OutboundBytes:                       stats.OutboundBytes,
+			OutboundRTPPackets:                  stats.OutboundRTPPackets,
+			OutboundRTCPPackets:                 stats.OutboundRTCPPackets,
 		},
 	}
 }
@@ -298,6 +300,23 @@ func (s *Source) Run(params defs.StaticSourceRunParams) error {
 	}
 }
 
+// Filter before SETUP: excluded audio is never subscribed to or exposed to
+// readers, recording, HLS or WebRTC. nil preserves upstream's default selection.
+func sourceMediaAllowed(media *description.Media, allowed *[]string) bool {
+	if media.IsBackChannel {
+		return false
+	}
+	if allowed == nil {
+		return true
+	}
+	for _, mediaType := range *allowed {
+		if string(media.Type) == mediaType {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Source) runInner(
 	ctx context.Context,
 	c *gortsplib.Client,
@@ -305,7 +324,13 @@ func (s *Source) runInner(
 	pathConf *conf.Path,
 	decodeErrors *errordumper.Dumper,
 ) error {
-	desc, _, err := c.Describe(u)
+	desc, res, err := c.Describe(u)
+	if err != nil {
+		return err
+	}
+
+	// Before SETUP: the client times packets with the clock rate of these formats.
+	err = applyG711RTPMap(desc, res.Body)
 	if err != nil {
 		return err
 	}
@@ -313,7 +338,7 @@ func (s *Source) runInner(
 	var medias []*description.Media
 
 	for _, m := range desc.Medias {
-		if !m.IsBackChannel {
+		if sourceMediaAllowed(m, pathConf.RTSPSourceMediaTypes) {
 			_, err = c.Setup(desc.BaseURL, m, 0, 0)
 			if err != nil {
 				return err
@@ -372,7 +397,7 @@ func (s *Source) runInner(
 		var subStream *stream.SubStream
 
 		rtsp.ToStream(
-			c,
+			&timestampRepairSource{Client: c, log: s, preserveNTP: pathConf.UseAbsoluteTimestamp},
 			desc2.Medias,
 			pathConf,
 			&subStream,

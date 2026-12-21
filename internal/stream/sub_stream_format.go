@@ -200,12 +200,25 @@ func (ssf *subStreamFormat) writeUnitInner(u *unit.Unit) error {
 	ssf.streamFormat.writeRTSP(u.RTPPackets, u.NTP)
 
 	for sr, onData := range ssf.streamFormat.onDatas {
-		sr.push(func() error {
-			if !sr.SkipOutboundBytes {
-				ssf.streamFormat.outboundBytes.Add(size)
-			}
-			return onData(u)
-		})
+		csr := sr
+		cOnData := onData
+		if csr.TimeNow == nil {
+			sr.push(func() error {
+				if !csr.SkipOutboundBytes {
+					ssf.streamFormat.outboundBytes.Add(size)
+				}
+				return cOnData(u)
+			})
+		} else {
+			receivedAt := csr.TimeNow()
+			sr.push(func() error {
+				csr.receivedAt = receivedAt
+				if !csr.SkipOutboundBytes {
+					ssf.streamFormat.outboundBytes.Add(size)
+				}
+				return cOnData(u)
+			})
+		}
 	}
 
 	return nil

@@ -1,6 +1,7 @@
 package api_test
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -19,11 +20,11 @@ type testStaticSourcesPathManager struct {
 	item *defs.APIStaticSource
 }
 
-func (*testStaticSourcesPathManager) APIPathsList() (*defs.APIPathList, error) {
+func (*testStaticSourcesPathManager) APIPathsList(context.Context) (*defs.APIPathList, error) {
 	return &defs.APIPathList{}, nil
 }
 
-func (*testStaticSourcesPathManager) APIPathsGet(string) (*defs.APIPath, error) {
+func (*testStaticSourcesPathManager) APIPathsGet(context.Context, string) (*defs.APIPath, error) {
 	return &defs.APIPath{}, nil
 }
 
@@ -31,11 +32,11 @@ func (*testStaticSourcesPathManager) APIForwardDestsList(string) (*defs.APIForwa
 	return &defs.APIForwardDestList{}, nil
 }
 
-func (*testStaticSourcesPathManager) APIReadersList(string) (*defs.APIPathReaderList, error) {
+func (*testStaticSourcesPathManager) APIReadersList(context.Context, string) (*defs.APIPathReaderList, error) {
 	return &defs.APIPathReaderList{}, nil
 }
 
-func (*testStaticSourcesPathManager) APIReadersGet(string, string) (*defs.APIPathReader, error) {
+func (*testStaticSourcesPathManager) APIReadersGet(context.Context, string, string) (*defs.APIPathReader, error) {
 	return nil, defs.ErrPathReaderNotFound
 }
 
@@ -43,7 +44,7 @@ func (*testStaticSourcesPathManager) APIForwardDestsGet(string, uuid.UUID) (*def
 	return nil, conf.ErrPathNotFound
 }
 
-func (m *testStaticSourcesPathManager) APIStaticSourcesGet(path string) (*defs.APIStaticSource, error) {
+func (m *testStaticSourcesPathManager) APIStaticSourcesGet(reqCtx context.Context, path string) (*defs.APIStaticSource, error) {
 	switch path {
 	case "my/nested/stream":
 		return m.item, nil
